@@ -351,7 +351,7 @@ watcher() {
   # panel never shows a running server whose next save could not fit in a stop.
   local t0
   t0="$(date +%s%N)"
-  if timeout 40 python3 /opt/flux/fluxsm.py console "sav 1" 2>/dev/null | grep -q 'WORLD IS SAVED'; then
+  if grep -q 'WORLD IS SAVED' < <(timeout 40 python3 /opt/flux/fluxsm.py console "sav 1" 2>/dev/null); then
     flux_log "first forced save in $((($(date +%s%N) - t0) / 1000000)) ms (the slow one; later ones take 2-4 s)"
   else
     flux_log "WARN the first forced save did not answer"
