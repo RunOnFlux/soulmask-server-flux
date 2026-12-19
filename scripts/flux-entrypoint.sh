@@ -133,18 +133,28 @@ steamcmd_run() {
   return "${rc}"
 }
 
+# The old build's appmanifest was set aside (.pre-fresh) for a new install over its files that did not
+# finish: put it back, so the update watcher still knows which build is installed. A record the
+# unfinished install started is replaced.
+put_back_record() {
+  local acf="${s}/steamapps/appmanifest_${FLUX_STEAM_APP}.acf"
+  [ -f "${acf}.pre-fresh" ] && [ -x "${s}/WS/Binaries/Linux/${FLUX_GAME_PROCESS}" ] && mv -f "${acf}.pre-fresh" "${acf}"
+  return 0
+}
+
 # Installs or updates the server. A node that cannot reach Steam's CDN must not leave the
 # container "updating" forever: every SteamCMD run has a deadline (FLUX_STEAMCMD_TIMEOUT, 30 min
 # for a first install, FLUX_STEAMCMD_UPDATE_TIMEOUT 10 min over an install). With a build already
 # installed, two failed tries start that build; with none, it retries for ever with a growing
 # pause (30 s doubling to 10 min) and says so in the state. Returns 2 when stopping.
 update_server() {
-  local attempt=0 validate="" limit rc pause=30 installed=0 steam_home
+  local attempt=0 validate="" limit rc pause=30 installed=0 steam_home fresh=0 seen refused
+  local acf="${s}/steamapps/appmanifest_${FLUX_STEAM_APP}.acf"
   # SteamCMD's depotcache onto the INSTALL volume (local to the node, never synced). It holds the manifests of
   # the installed build, which the NEXT update needs and which Steam refuses to an anonymous login once a build
   # is old; in the container's own layer they are lost on every redeploy and the first update after it fails
-  # with "state is 0x6 after update job" (Icarus, Rust, DST). The fresh-install fallback of those images is
-  # not ported here.
+  # with "state is 0x6 after update job" (Icarus, Rust, DST). When they are missing anyway (an install from
+  # before this), the update is done once as a new install over the files (below).
   steam_home="${HOME:-/root}/.local/share/Steam"
   mkdir -p "${s}/flux-steam/depotcache" "${steam_home}"
   if [ ! -L "${steam_home}/depotcache" ]; then
@@ -152,6 +162,8 @@ update_server() {
     rm -rf "${steam_home}/depotcache"
     ln -s "${s}/flux-steam/depotcache" "${steam_home}/depotcache"
   fi
+  # A stop in the middle of a new install over the files leaves the old build's record only as .pre-fresh.
+  put_back_record
   if flux_truthy "${SKIP_UPDATE:-}" && [ -x "${s}/WS/Binaries/Linux/${FLUX_GAME_PROCESS}" ]; then
     flux_log "SKIP_UPDATE is set: not updating the server files"
     return 0
@@ -159,29 +171,48 @@ update_server() {
   sm state updating "Downloading the server from Steam"
   flux_log "updating the server from Steam (app ${FLUX_STEAM_APP})"
   while true; do
-    [ "${terminating}" = "1" ] && return 2
+    if [ "${terminating}" = "1" ]; then
+      put_back_record
+      return 2
+    fi
     attempt=$((attempt + 1))
     installed=0
     [ -x "${s}/WS/Binaries/Linux/${FLUX_GAME_PROCESS}" ] && installed=1
     limit="${FLUX_STEAMCMD_TIMEOUT:-1800}"
-    [ "${installed}" = "1" ] && limit="${FLUX_STEAMCMD_UPDATE_TIMEOUT:-600}"
+    # A new install over the files re-checks every file: it gets the first install's deadline.
+    [ "${installed}" = "1" ] && [ "${fresh}" = "0" ] && limit="${FLUX_STEAMCMD_UPDATE_TIMEOUT:-600}"
+    seen="$(flux_file_size "${steam_home}/logs/content_log.txt")"
     # app_info_update + a second app_update in the same run: SteamCMD answers "Missing
     # configuration" to a first app_update now and then.
     # shellcheck disable=SC2086  # validate is "" or "validate"
     steamcmd_run "${limit}" +force_install_dir "${s}" +login anonymous +@sSteamCmdForcePlatformType linux +app_info_update 1 +app_update "${FLUX_STEAM_APP}" +app_update "${FLUX_STEAM_APP}" ${validate} +quit
     rc=$?
-    [ "${terminating}" = "1" ] && return 2
+    if [ "${terminating}" = "1" ]; then
+      put_back_record
+      return 2
+    fi
     # "state is 0x6 after update job" is a failure whatever the exit code says: Steam no longer serves the
-    # installed build's manifests to an anonymous login. A retry (even with validate) cannot get past it.
+    # installed build's manifests to an anonymous login. A retry (even with validate) cannot get past it;
+    # only an install over the files WITHOUT the old build's record does. Once per update.
     if grep -aqE "state is 0x6( |$)" /tmp/steamcmd.log; then
-      if [ "${installed}" = "1" ]; then
-        flux_log "WARN Steam no longer serves the installed build's manifests (state is 0x6): not retrying; starting the build already installed ($(flux_installed_build "${s}/steamapps/appmanifest_${FLUX_STEAM_APP}.acf"))"
-        sm state updating "Steam did not update the server: starting the build already installed"
-        return 0
+      if [ "${installed}" = "1" ] && [ "${fresh}" = "0" ] && [ -f "${acf}" ]; then
+        refused=""
+        if tail -c +"$((seen + 1))" "${steam_home}/logs/content_log.txt" 2>/dev/null | flux_manifest_denied "${FLUX_STEAM_APP}"; then
+          refused=" (Steam refused the manifest of build $(flux_installed_build "${acf}"))"
+        fi
+        fresh=1
+        attempt=0
+        validate=""
+        mv -f "${acf}" "${acf}.pre-fresh"
+        rm -rf "${s}/steamapps/downloading" "${s}/steamapps/temp"
+        flux_log "WARN the installed build cannot be updated (state is 0x6)${refused}; updating as a new install over its files"
+        sm state updating "Downloading the server from Steam (new install over the old files)"
+        continue
       fi
       rc=8
     fi
     if [ "${rc}" = "0" ] && [ -x "${s}/WS/Binaries/Linux/${FLUX_GAME_PROCESS}" ]; then
+      rm -f "${acf}.pre-fresh"
       flux_log "server build $(flux_installed_build "${s}/steamapps/appmanifest_${FLUX_STEAM_APP}.acf")"
       return 0
     fi
@@ -190,6 +221,7 @@ update_server() {
     [ "${rc}" = "124" ] && why="no answer within ${limit} s (Steam's servers unreachable from this node?) ${why}"
     if [ "${installed}" = "1" ]; then
       if [ "${attempt}" -ge "${FLUX_STEAMCMD_UPDATE_TRIES:-2}" ]; then
+        put_back_record
         flux_log "WARN could not update from Steam (${why}); starting the build already installed ($(flux_installed_build "${s}/steamapps/appmanifest_${FLUX_STEAM_APP}.acf"))"
         sm state updating "Steam did not answer: starting the build already installed"
         return 0
@@ -198,7 +230,10 @@ update_server() {
       validate="validate"
       sleep 5 &
       wait $!
-      [ "${terminating}" = "1" ] && return 2
+      if [ "${terminating}" = "1" ]; then
+        put_back_record
+        return 2
+      fi
       continue
     fi
     flux_log "WARN the server could not be downloaded from Steam (attempt ${attempt}): ${why}; retrying in ${pause}s"

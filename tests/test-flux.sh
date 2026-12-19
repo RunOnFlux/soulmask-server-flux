@@ -62,6 +62,16 @@ printf '"AppState"\n{\n\t"appid"\t\t"3017300"\n\t"buildid"\t\t"25955350"\n}\n' >
 check "installed build" "25955350" "$(flux_installed_build "${tmp}/manifest.acf")"
 check "public build from app_info" "25960000" "$(printf '%s\n' '"3017300"' '{' '"branches"' '{' '"public"' '{' '"buildid"		"25960000"' '}' '"beta"' '{' '"buildid"		"1"' '}' | flux_public_build)"
 
+# --- Steam: a refused manifest ------------------------------------------------------------------
+denial="[2026-12-19 02:04:52] CDepotDownloadMgr::BYldRequestDepotManifest(App: 3017300, Depot: 3017301, Manifest: 992661325890226997, branch: ): Failed to get manifest request code, 'Access Denied'"
+check "a refused manifest of the app is seen" "0" "$(status flux_manifest_denied 3017300 <<<"${denial}")"
+check "one of another app is not" "1" "$(status flux_manifest_denied 228980 <<<"${denial}")"
+check "a failure without the refusal is not" "1" "$(status flux_manifest_denied 3017300 <<<"[x] AppID 3017300 update canceled : Failed downloading 1 manifests (No connection)")"
+check "an empty log is not" "1" "$(status flux_manifest_denied 3017300 </dev/null)"
+printf 'ab' >"${tmp}/sz"
+check "the size of a missing file is 0" "0" "$(flux_file_size "${tmp}/none")"
+check "the size of a file" "2" "$(flux_file_size "${tmp}/sz")"
+
 # --- fluxsm.py ---------------------------------------------------------------------------------
 data="${tmp}/data"
 server="${tmp}/server"

@@ -241,6 +241,21 @@ flux_installed_build() {
   awk -F'"' '$2 == "buildid" { print $4; exit }' "$1"
 }
 
+# $1 = a file. Prints its size in bytes, 0 when it does not exist.
+flux_file_size() {
+  if [ -f "$1" ]; then wc -c <"$1" | tr -d ' '; else echo 0; fi
+}
+
+# stdin = lines of SteamCMD's content log, $1 = the app. True when Steam refused the request code
+# for one of the app's depot manifests: the installed build's manifest is not in the depotcache, so
+# no update can succeed while appmanifest_<app>.acf names that build.
+flux_manifest_denied() {
+  awk -v app="BYldRequestDepotManifest(App: $1," '
+    index($0, app) && index($0, "Failed to get manifest request code, '"'"'Access Denied'"'"'") { found = 1 }
+    END { exit !found }
+  '
+}
+
 # stdin = steamcmd +app_info_print output. Prints the public branch's buildid.
 flux_public_build() {
   awk '

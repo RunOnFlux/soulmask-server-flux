@@ -14,6 +14,9 @@ on every start, run as uid 1000 under a supervisor that:
   ~45 s); Flux allows 10 s
 - never starts the game on a missing world it had (a half-synced data volume on Flux's second
   node): the newest backup with that map's world is put back, or the start waits for it
+- keeps SteamCMD's depot cache on the install volume (`flux-steam/depotcache`): it holds the installed build's manifest, which an
+  update starts from and which Steam refuses an anonymous login once a newer build is public. An update that still ends
+  `state is 0x6` is done once as a new install over the installed files (the old record is put back if that does not finish)
 - restarts the server in place when it ends on its own, with a restart budget
 - marks the server ready only when the game's console answers (it builds its dungeons for about a
   minute after the world loads, answering nothing)

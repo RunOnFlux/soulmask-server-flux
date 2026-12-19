@@ -49,20 +49,35 @@ check "the unit tests pass with the image's Python" "0" "$(status bash -c 'cd /t
 # (sav 1, qi, lp, sc, usp, close <s>), writes its world on a save and exits on SIGTERM.
 cat >/usr/local/bin/steamcmd <<'STUB'
 #!/bin/bash
+echo "$*" >>/tmp/steamcmd-calls
 dir=""
 while [ $# -gt 0 ]; do
   [ "$1" = "+force_install_dir" ] && dir="$2"
   shift
 done
 [ -n "${dir}" ] || exit 0
-mkdir -p "${dir}/linux64" "${dir}/WS/Binaries/Linux" "${dir}/WS/Config/GameplaySettings" "${dir}/steamapps"
-printf '"AppState"\n{\n\t"buildid"\t\t"100"\n}\n' >"${dir}/steamapps/appmanifest_3017300.acf"
+# Like SteamCMD: an installed build is updated from its manifest in the depot cache; without it the
+# manifest is asked of Steam, which refuses any build but the public one (/tmp/standin-build).
+acf="${dir}/steamapps/appmanifest_3017300.acf"
+steam="${HOME}/.local/share/Steam"
+public="$(cat /tmp/standin-build 2>/dev/null || echo 100)"
+installed="$(awk -F'"' '$2 == "buildid" { print $4 }' "${acf}" 2>/dev/null)"
+if [ -n "${installed}" ] && [ "${installed}" != "${public}" ] && [ ! -f "${steam}/depotcache/3017301_${installed}.manifest" ]; then
+  mkdir -p "${steam}/logs"
+  echo "[now] CDepotDownloadMgr::BYldRequestDepotManifest(App: 3017300, Depot: 3017301, Manifest: ${installed}, branch: ): Failed to get manifest request code, 'Access Denied'" >>"${steam}/logs/content_log.txt"
+  echo "Error! App '3017300' state is 0x6 after update job."
+  exit 8
+fi
+mkdir -p "${dir}/linux64" "${dir}/WS/Binaries/Linux" "${dir}/WS/Config/GameplaySettings" "${dir}/steamapps" "${steam}/depotcache"
+printf '"AppState"\n{\n\t"buildid"\t\t"%s"\n}\n' "${public}" >"${acf}"
+: >"${steam}/depotcache/3017301_${public}.manifest"
 printf '{"0": {"ExpRatio": 1, "MaxLevel": 60}, "1": {"ExpRatio": 1, "MaxLevel": 60}, "2": {"ExpRatio": 1, "MaxLevel": 60}}\n' >"${dir}/WS/Config/GameplaySettings/GameXishu_Template.json"
 printf '{"0": {"ExpRatio": 3}, "1": {"ExpRatio": 3}, "2": {"ExpRatio": 3}}\n' >"${dir}/WS/Config/GameplaySettings/GameXishu_Template_Fast.json"
 cp /t/image/standin-server.py "${dir}/WS/Binaries/Linux/WSServer-Linux-Shipping"
 chmod +x "${dir}/WS/Binaries/Linux/WSServer-Linux-Shipping"
 STUB
 chmod +x /usr/local/bin/steamcmd
+cp /usr/local/bin/steamcmd /tmp/steamcmd.standin
 
 data=/mnt/soulmask/data
 server=/mnt/soulmask/server
@@ -153,17 +168,84 @@ check "and says why" "1" "$(grep -c 'starting the build already installed' /tmp/
 kill -TERM "${entry}"
 wait_for '! kill -0 ${entry} 2>/dev/null' 20
 
-# --- Steam answers "state is 0x6" (exit 0 or not) for an install that is there: not retried, it starts ----------
+# --- Steam answers "state is 0x6" (exit 0 or not) for an install that is there: one new install over its files ----------
 check "the depotcache is on the install volume" "/mnt/soulmask/server/flux-steam/depotcache" "$(readlink "${HOME:-/root}/.local/share/Steam/depotcache")"
+acf="${server}/steamapps/appmanifest_3017300.acf"
+build() { awk -F'"' '$2 == "buildid" { print $4 }' "${acf}"; }
+solved() { grep -c force_install_dir /tmp/steamcmd-calls; }
+# One container start: until the server runs, then a stop. $1 = the log.
+start_once() {
+  /opt/flux/flux-entrypoint.sh >"$1" 2>&1 &
+  local pid=$!
+  wait_for '[ "$(jstate state)" = running ]' 60
+  kill -TERM "${pid}"
+  wait_for '! kill -0 '"${pid}"' 2>/dev/null' 20
+}
+# A SteamCMD that always ends 0x6 (exit 0): once as an update, then the new install over the files, which ends 0x6 too.
 printf '#!/bin/bash\necho call >>/tmp/steamcmd-calls\necho "Error! App 3017300 state is 0x6 after update job."\nexit 0\n' >/usr/local/bin/steamcmd
 : >/tmp/steamcmd-calls
 /opt/flux/flux-entrypoint.sh >/tmp/entry6.log 2>&1 &
 entry=$!
-check "a 0x6 (exit 0) starts the installed build" "0" "$(status wait_for '[ "$(jstate state)" = running ]' 40)"
-check "after ONE steamcmd call" "1" "$(wc -l </tmp/steamcmd-calls)"
-check "and says why" "1" "$(grep -c 'state is 0x6' /tmp/entry6.log)"
+check "a 0x6 (exit 0) that stays: the installed build starts" "0" "$(status wait_for '[ "$(jstate state)" = running ]' 60)"
+check "after the update, the new install and its one retry" "3" "$(wc -l </tmp/steamcmd-calls)"
+check "and says why" "1" "$(grep -c 'cannot be updated (state is 0x6)' /tmp/entry6.log)"
+check "the build's record is put back" "100" "$(build)"
+check "and nothing is left aside" "1" "$(status test -e "${acf}.pre-fresh")"
 kill -TERM "${entry}"
-wait_for '! kill -0 ${entry} 2>/dev/null' 20
+wait_for '! kill -0 '"${entry}"' 2>/dev/null' 20
+
+cp /tmp/steamcmd.standin /usr/local/bin/steamcmd
+# A new container (SteamCMD's own folder starts empty) and a new build on Steam.
+rm -rf "${HOME}/.local/share/Steam/depotcache"
+echo 200 >/tmp/standin-build
+: >/tmp/steamcmd-calls
+start_once /tmp/entry7.log
+check "a new container updates from the kept cache" "200" "$(build)"
+check "in one SteamCMD call" "1" "$(solved)"
+# An install whose cache is gone: Steam refuses its manifest, and the update goes on as a new install.
+rm -f "${server}/flux-steam/depotcache"/*
+echo 300 >/tmp/standin-build
+: >/tmp/steamcmd-calls
+start_once /tmp/entry8.log
+check "an install without its cached manifest still updates" "300" "$(build)"
+check "on the second call" "2" "$(solved)"
+check "which does not validate" "0" "$(grep -c validate /tmp/steamcmd-calls)"
+check "the log names the refused build" "1" "$(grep -c 'Steam refused the manifest of build 200' /tmp/entry8.log)"
+check "and nothing is left aside" "1" "$(status test -e "${acf}.pre-fresh")"
+# The new install fails for another reason: the install keeps its appmanifest and starts.
+rm -f "${server}/flux-steam/depotcache"/*
+echo 400 >/tmp/standin-build
+cat >/usr/local/bin/steamcmd <<'STUB'
+#!/bin/bash
+for a in "$@"; do [ "${prev:-}" = "+force_install_dir" ] && dir="$a"; prev="$a"; done
+[ -n "${dir:-}" ] && [ ! -f "${dir}/steamapps/appmanifest_3017300.acf" ] && { echo "Error! App '3017300' state is 0x202 after update job."; exit 8; }
+exec /tmp/steamcmd.standin "$@"
+STUB
+chmod +x /usr/local/bin/steamcmd
+start_once /tmp/entry9.log
+check "a failed install over the top keeps the appmanifest" "300" "$(build)"
+check "and the server starts on it" "1" "$(grep -c 'starting the build already installed' /tmp/entry9.log)"
+check "with nothing left aside" "1" "$(status test -e "${acf}.pre-fresh")"
+# A stop in the middle of that install: the record is back at once, and the stop is a stop.
+cat >/usr/local/bin/steamcmd <<'STUB'
+#!/bin/bash
+for a in "$@"; do [ "${prev:-}" = "+force_install_dir" ] && dir="$a"; prev="$a"; done
+[ -n "${dir:-}" ] && [ ! -f "${dir}/steamapps/appmanifest_3017300.acf" ] && exec sleep 1000
+exec /tmp/steamcmd.standin "$@"
+STUB
+/opt/flux/flux-entrypoint.sh >/tmp/entry10.log 2>&1 &
+entry=$!
+check "the new install is under way" "0" "$(status wait_for 'test -e "${acf}.pre-fresh"' 30)"
+sleep 1
+kill -TERM "${entry}"
+check "a stop during it ends the supervisor" "0" "$(status wait_for '! kill -0 '"${entry}"' 2>/dev/null' 20)"
+check "as a stop, not a crash" "stopped" "$(jstate state)"
+check "with the build's record put back" "300" "$(build)"
+# A container killed in the middle of it: the next start puts the record back.
+mv "${acf}" "${acf}.pre-fresh"
+start_once /tmp/entry11.log
+check "a kill during the install over the top keeps the build's record" "300" "$(build)"
+cp /tmp/steamcmd.standin /usr/local/bin/steamcmd
 
 # --- flux.log is local; the banner ----------------------------------------------------------------
 fl_srv=/mnt/soulmask/server

@@ -76,6 +76,13 @@ A change to what the image does bumps `VERSION` and gets a line under "Versions"
   copy of a database being written can be torn.
 - **The stdout of the server repeats its log with every level-streaming line.** It goes to
   /dev/null; Saved/Logs/WS.log (a link to the local log folder) is tailed to docker logs instead.
+- **Steam refuses an anonymous login the manifest of any build but the public one**, and SteamCMD needs the installed
+  build's manifest to update from it. SteamCMD's `depotcache` is a link to `$FLUX_SERVER_DIR/flux-steam/depotcache` (it
+  lives as long as the install it describes). An update that still ends `state is 0x6` (an install from before that, or a
+  lost cache) is done ONCE as a new install over the files: the `appmanifest` is kept as `.pre-fresh`, `steamapps/downloading`
+  and `temp` are cleared, and the record is put back if the install does not finish (end of tries, a stop, or the next
+  start after a kill: `put_back_record`). The fresh install re-checks all 2.2 GB (download only what differs) and gets the
+  first-install deadline. `validate` does not help: it starts from the same manifest.
 - **Empty env = unset**: the marketplace writes blank declared parameters as `NAME=`.
 - **Flux stops a container with Docker's default 10 seconds.**
 - **`flux.log` is local** (`$FLUX_SERVER_DIR/flux-logs/flux.log`, 5 MB then one `.1`), never on the synced data volume: a constantly written file there is constant Syncthing traffic. `flux_log_migrate` moves an old one off the data volume at start. `flux_banner` prints the FluxCloud banner at container start and every generation; its text is tested.
