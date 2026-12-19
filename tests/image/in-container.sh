@@ -242,10 +242,19 @@ check "a stop during it ends the supervisor" "0" "$(status wait_for '! kill -0 '
 check "as a stop, not a crash" "stopped" "$(jstate state)"
 check "with the build's record put back" "300" "$(build)"
 # A container killed in the middle of it: the next start puts the record back.
-mv "${acf}" "${acf}.pre-fresh"
-start_once /tmp/entry11.log
-check "a kill during the install over the top keeps the build's record" "300" "$(build)"
+# The normal stand-in is back, and SKIP_UPDATE makes the start call no steamcmd at all: only the put-back
+# at the start of update_server can restore the record (the stop path of a run cannot).
 cp /tmp/steamcmd.standin /usr/local/bin/steamcmd
+mv "${acf}" "${acf}.pre-fresh"
+: >/tmp/steamcmd-calls
+SKIP_UPDATE=1 /opt/flux/flux-entrypoint.sh >/tmp/entry11.log 2>&1 &
+entry=$!
+check "after a kill during the install over the top, the server starts" "0" "$(status wait_for '[ "$(jstate state)" = running ]' 60)"
+check "the build's record is put back at the start" "300" "$(build)"
+check "with nothing left aside" "1" "$(status test -e "${acf}.pre-fresh")"
+check "and no steamcmd call" "0" "$(wc -l </tmp/steamcmd-calls)"
+kill -TERM "${entry}"
+wait_for '! kill -0 '"${entry}"' 2>/dev/null' 20
 
 # --- flux.log is local; the banner ----------------------------------------------------------------
 fl_srv=/mnt/soulmask/server
